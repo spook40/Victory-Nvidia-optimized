@@ -435,14 +435,35 @@ pub(crate) fn keep_freed() -> bool {
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
 /// buffers, loose shadows, and the mapped pipeline library), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
-/// With plenty of it five minutes ([`keep_freed`]).
+/// when free physical RAM or OS commit headroom is low. Never returns less
+/// than 1,000 ms. With plenty of RAM on >32 GiB hosts, keeps caches 5 min ([`keep_freed`]).
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     let effective = match (avail_phys, crate::residency::headroom()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    let tier = crate::residency::ram_tier();
+    ram_idle_for_tier(
+        effective,
+        keep_freed() && tier == crate::residency::RamTier::High,
+        tier,
+        crate::residency::critical_commit(),
+    )
+}
+
+fn ram_idle_for_tier(avail_phys: Option<u64>, keep: bool, tier: crate::residency::RamTier, critical: bool) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if critical {
+        return 1_000;
+    }
+    if tier == crate::residency::RamTier::Low {
+        return match avail_phys {
+            Some(avail) if avail < 2 * GIB => 1_500,
+            Some(avail) if avail < 4 * GIB => 3_000,
+            _ => 5_000,
+        };
+    }
+    ram_idle_for(avail_phys, keep)
 }
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
@@ -509,6 +530,9 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        crate::ahead::trim();
+        crate::list::trim_idle(false);
+        crate::list::thin::trim_words(false);
     }
     let vram = host().and_then(|h| h.video_memory());
     if vram.is_some_and(|[budget, used, ..]| used >= budget / 100 * 90) {
@@ -567,7 +591,11 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
+        let default = match crate::residency::ram_tier() {
+            crate::residency::RamTier::Low => 8,
+            crate::residency::RamTier::Mid => 16,
+            crate::residency::RamTier::High => 64,
+        };
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
 }
@@ -2473,10 +2501,13 @@ fn upload_bucket(size: u64) -> Option<u64> {
 fn spare_upload_limit() -> u64 {
     if crate::residency::critical_commit() || crate::residency::pressured() {
         0
-    } else if keep_freed() && !crate::residency::limited_host_ram() {
-        UPLOAD_SPARE_KEPT
     } else {
-        UPLOAD_SPARE_MOST
+        match crate::residency::ram_tier() {
+            crate::residency::RamTier::Low => 48 << 20,
+            crate::residency::RamTier::Mid => UPLOAD_SPARE_MOST,
+            crate::residency::RamTier::High if keep_freed() => UPLOAD_SPARE_KEPT,
+            crate::residency::RamTier::High => UPLOAD_SPARE_MOST,
+        }
     }
 }
 
@@ -2550,10 +2581,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
+                let limit = match crate::residency::ram_tier() {
+                    crate::residency::RamTier::Low if crate::residency::critical_commit() => 0,
+                    crate::residency::RamTier::Low => 64 << 20,
+                    crate::residency::RamTier::Mid => SPARE_MOST,
+                    crate::residency::RamTier::High if keep_freed() => SPARE_KEPT,
+                    crate::residency::RamTier::High => SPARE_MOST,
                 };
                 spare.give(chunk, size, limit)
             } else {
@@ -2622,7 +2655,24 @@ fn trim_spare_chunks() {
     }
     clear_spare_uploads(&UPLOAD_SPARE);
     clear_spare_uploads(&SHARED_SPARE);
+    send::trim();
     crate::shadow::trim_window_spare();
+}
+
+/// Emergency reclaim invoked immediately upon `E_OUTOFMEMORY` from D3D12
+/// resource creation: drains idle scratch/upload/staging/ahead/window/list caches.
+pub(crate) fn emergency_trim() {
+    trim_spare_chunks();
+    if let Ok(mut kept) = PRELUDES.try_lock() && !kept.is_empty() {
+        let gone = std::mem::take(&mut *kept);
+        PRELUDES_ALIVE.fetch_sub(gone.len() as u64, Ordering::Relaxed);
+        drop(kept);
+        drop(gone);
+    }
+    crate::pool::emergency_trim_staging();
+    crate::ahead::trim();
+    crate::list::trim_idle(true);
+    crate::list::thin::trim_words(true);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -10165,21 +10215,25 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-        };
+        let made = create_with_oom_retry(|| {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a read-back buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )?;
+            }
+            Ok(buffer)
+        });
         match made {
-            Ok(()) => buffer,
+            Ok(buffer) => buffer,
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
             }
@@ -10206,38 +10260,52 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible upload buffer (only read by later submissions).
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
-        #[cfg(feature = "diagnostics")]
-        if made.is_ok()
-            && let Some(b) = &buffer
-        {
-            crate::book::made(b, || "an upload buffer".into());
-        }
+        let made = create_with_oom_retry(|| {
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-visible upload buffer (only read by later submissions).
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut buffer,
+                    )
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        b.Map(0, None, Some(&mut data))
+                    })?;
+            }
+            Ok((buffer, data))
+        });
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok((buffer, data)) => {
+                #[cfg(feature = "diagnostics")]
+                if let Some(b) = &buffer {
+                    crate::book::made(b, || "an upload buffer".into());
+                }
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }
         }
+    }
+}
+
+fn create_with_oom_retry<T>(mut make: impl FnMut() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    match make() {
+        Ok(value) => Ok(value),
+        Err(error) if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
+            crate::residency::allocation_error(&error);
+            make()
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -11536,38 +11604,42 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
         let flags = if wait_residency { not_resident() } else { D3D12_HEAP_FLAG_NONE };
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    flags,
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    if wait_residency {
-                        resident(&self.device, b)?;
-                        mapped(&self.device)?;
-                    }
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
-        #[cfg(feature = "diagnostics")]
-        if made.is_ok()
-            && let Some(b) = &buffer
-        {
-            crate::book::made(b, || "a shared buffer".into());
-        }
+        let made = create_with_oom_retry(|| {
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-visible buffer.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        flags,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        if wait_residency {
+                            resident(&self.device, b)?;
+                            mapped(&self.device)?;
+                        }
+                        b.Map(0, None, Some(&mut data))
+                    })?;
+            }
+            Ok((buffer, data))
+        });
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok((buffer, data)) => {
+                #[cfg(feature = "diagnostics")]
+                if let Some(b) = &buffer {
+                    crate::book::made(b, || "a shared buffer".into());
+                }
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }

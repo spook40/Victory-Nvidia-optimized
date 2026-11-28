@@ -104,8 +104,14 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
-    if !crate::residency::allow_staging_growth(false)
+    let most = match crate::residency::ram_tier() {
+        crate::residency::RamTier::Low => 16 << 20,
+        crate::residency::RamTier::Mid => 32 << 20,
+        crate::residency::RamTier::High => MOST,
+    };
+    if crate::residency::pressured()
+        || crate::residency::critical_commit()
+        || !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0

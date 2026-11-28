@@ -38,6 +38,33 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
+/// CPU topology used to size worker pools cleanly across hybrid Intel (P+E)
+/// and homogeneous AMD/Intel CPUs.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Topology {
+    pub(crate) total: usize,
+    pub(crate) fast: usize,
+    pub(crate) hybrid: bool,
+}
+
+fn topology_from(sets: &[(u32, u8)], fallback_total: usize) -> Topology {
+    let total = if sets.is_empty() { fallback_total.max(1) } else { sets.len() };
+    let fast = fast_of(sets);
+    if fast.is_empty() {
+        Topology { total, fast: total, hybrid: false }
+    } else {
+        Topology { total, fast: fast.len(), hybrid: true }
+    }
+}
+
+pub(crate) fn topology() -> Topology {
+    static TOPO: std::sync::OnceLock<Topology> = std::sync::OnceLock::new();
+    *TOPO.get_or_init(|| {
+        let fallback = std::thread::available_parallelism().map_or(4, |n| n.get());
+        topology_from(&cpu_sets(), fallback)
+    })
+}
+
 /// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
 /// one by one; 2 (the default): the threads they share their work with too;
 /// 3: those that work beside the rest as well (lists translated, descriptors
@@ -169,6 +196,9 @@ mod tests {
         assert!(fast_of(&[(256, 0), (257, 0)]).is_empty());
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
+        assert_eq!(topology_from(&[(0, 1), (1, 1), (2, 0), (3, 0)], 4), Topology { total: 4, fast: 2, hybrid: true });
+        assert_eq!(topology_from(&[(0, 0), (1, 0), (2, 0), (3, 0)], 4), Topology { total: 4, fast: 4, hybrid: false });
+        assert_eq!(topology_from(&[], 12), Topology { total: 12, fast: 12, hybrid: false });
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
     }
 }

@@ -3151,10 +3151,10 @@ impl State {
             Some(mb) => mb << 20,
             None => {
                 let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
-                if crate::residency::limited_host_ram() {
-                    base.min(128 << 20)
-                } else {
-                    base
+                match crate::residency::ram_tier() {
+                    crate::residency::RamTier::Low => base.min(64 << 20),
+                    crate::residency::RamTier::Mid => base.min(128 << 20),
+                    crate::residency::RamTier::High => base,
                 }
             }
         };
@@ -3287,11 +3287,11 @@ impl State {
         let bytes_at_most = if required || asked.is_some() {
             bytes_at_most
         } else {
-            crate::residency::prefetch_limit(
+            crate::residency::prefetch_limit_for(
                 bytes_at_most,
                 crate::residency::pressured(),
                 crate::residency::critical_commit(),
-                crate::residency::limited_host_ram(),
+                crate::residency::ram_tier(),
                 crate::texture::live_staging_bytes(),
             )
         };

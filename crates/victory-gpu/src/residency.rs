@@ -1,4 +1,4 @@
-﻿//! Host-memory admission for speculative texture work and reusable upload storage.
+//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -23,6 +23,7 @@ static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
         RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+        crate::host::emergency_trim();
     }
 }
 
@@ -90,17 +91,45 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     has_growth_reserve(sample_commit(now), bake)
 }
 
-pub(crate) fn limited_host_ram() -> bool {
-    static LIMITED: OnceLock<bool> = OnceLock::new();
-    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RamTier {
+    /// 16 GB class and smaller (`<= 20 GiB` physical RAM).
+    Low,
+    /// 24–32 GB class (`20..=32 GiB` physical RAM).
+    Mid,
+    /// > 32 GB physical RAM (or unknown query fallback).
+    High,
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
-        physical < 5 * GIB || commit < 6 * GIB
-    } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+pub(crate) fn ram_tier_for(total_phys: Option<u64>) -> RamTier {
+    match total_phys {
+        Some(phys) if phys <= 20 * GIB => RamTier::Low,
+        Some(phys) if phys <= 32 * GIB => RamTier::Mid,
+        Some(_) | None => RamTier::High,
     }
+}
+
+pub(crate) fn ram_tier() -> RamTier {
+    static TIER: OnceLock<RamTier> = OnceLock::new();
+    *TIER.get_or_init(|| ram_tier_for(memory_status().map(|s| s.ullTotalPhys)))
+}
+
+fn next_pressure_for(was: bool, physical: u64, commit: u64, tier: RamTier) -> bool {
+    let (commit_enter, commit_clear) = if tier == RamTier::Low {
+        (4608 * MIB, 5632 * MIB)
+    } else {
+        (4 * GIB, 6 * GIB)
+    };
+    if was {
+        physical < 5 * GIB || commit < commit_clear
+    } else {
+        physical <= 3 * GIB || commit <= commit_enter
+    }
+}
+
+#[cfg(test)]
+fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    next_pressure_for(was, physical, commit, RamTier::Mid)
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
@@ -109,7 +138,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for(was, physical, commit, ram_tier());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -148,14 +177,22 @@ pub(crate) fn critical_commit() -> bool {
 
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
-pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
+pub(crate) fn prefetch_limit_for(bytes: u64, pressure: bool, critical: bool, tier: RamTier, staging: u64) -> u64 {
     if critical {
         bytes.min(16 << 20)
-    } else if pressure || (limited && staging >= GIB) {
-        bytes.min(64 << 20)
+    } else if pressure {
+        bytes.min(if tier == RamTier::Low { 32 << 20 } else { 64 << 20 })
+    } else if (tier == RamTier::Low && staging >= 512 * MIB) || (tier == RamTier::Mid && staging >= GIB) {
+        bytes.min(if tier == RamTier::Low { 32 << 20 } else { 64 << 20 })
     } else {
         bytes
     }
+}
+
+#[cfg(test)]
+pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
+    let tier = if limited { RamTier::Mid } else { RamTier::High };
+    prefetch_limit_for(bytes, pressure, critical, tier, staging)
 }
 
 #[cfg(test)]
@@ -197,5 +234,13 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+        // 16 GB class (RamTier::Low) tightens earlier cleanly.
+        assert_eq!(ram_tier_for(Some(16 * GIB)), RamTier::Low);
+        assert_eq!(ram_tier_for(Some(32 * GIB)), RamTier::Mid);
+        assert_eq!(ram_tier_for(Some(64 * GIB)), RamTier::High);
+        assert_eq!(prefetch_limit_for(512 << 20, false, false, RamTier::Low, 512 * MIB), 32 << 20);
+        assert_eq!(prefetch_limit_for(512 << 20, false, false, RamTier::Low, 512 * MIB - 1), 512 << 20);
+        assert!(next_pressure_for(false, 8 * GIB, 4608 * MIB, RamTier::Low));
+        assert!(!next_pressure_for(true, 5 * GIB, 5632 * MIB, RamTier::Low));
     }
 }

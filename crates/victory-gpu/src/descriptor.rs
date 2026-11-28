@@ -469,12 +469,16 @@ pub(crate) fn sync_heaps() {
         } else {
             let of_tables = std::sync::atomic::AtomicU64::new(0);
             crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+                let mut local_tabled = 0u64;
                 for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
                     if host.copied_tabled(index, frame) {
-                        of_tables.fetch_add(1, Relaxed);
+                        local_tabled += 1;
                     } else {
                         host.mirror(index, start + u64::from(index) * step, false);
                     }
+                }
+                if local_tabled != 0 {
+                    of_tables.fetch_add(local_tabled, Relaxed);
                 }
             });
             of_tables.into_inner()
@@ -501,6 +505,7 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
+        let copied_waits = host.copied_waits();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
         let jobs = parts.len().div_ceil(pages_a_job);
         let process_chunk = |chunk: &[(usize, usize)]| -> SyncPart {
@@ -565,39 +570,41 @@ pub(crate) fn sync_heaps() {
                             .and_then(|b| b.try_into().ok())
                             .map_or(0, u32::from_le_bytes)
                     };
-                    if !samplers && word(0) == VIEW_TAG {
-                        // A draw's own table: the draw makes what it
-                        // reads of it (`draw.rs` `tables`).
-                        if host.copied_tabled(index, frame) {
-                            out.tabled += 1;
-                            continue;
-                        }
-                        // Buffer views and placed textures get no host
-                        // slot from this anyway, they wait for a draw
-                        // or a pass: noted some frames on, unless a
-                        // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
-                            out.wait.push(index);
-                            continue;
-                        }
+                    let w0 = word(0);
+                    if samplers {
+                        out.make.push(index);
+                        out.kinds[3] += 1;
+                        continue;
                     }
-                    // No view, in a slot that shows none: nothing to make or
-                    // unmake (32,000 of 41,000 a frame on the water, run
-                    // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
-                        out.nothing += 1;
+                    if w0 != VIEW_TAG {
+                        // No view, in a slot that shows none: nothing to make or
+                        // unmake (32,000 of 41,000 a frame on the water, run
+                        // b2-water).
+                        if host.shows_none(index) {
+                            out.nothing += 1;
+                        } else {
+                            out.make.push(index);
+                            out.kinds[0] += 1;
+                        }
+                        continue;
+                    }
+                    // A draw's own table: the draw makes what it
+                    // reads of it (`draw.rs` `tables`).
+                    if host.copied_tabled(index, frame) {
+                        out.tabled += 1;
+                        continue;
+                    }
+                    let w2 = word(2);
+                    // Buffer views and placed textures get no host
+                    // slot from this anyway, they wait for a draw
+                    // or a pass: noted some frames on, unless a
+                    // draw's table turns out to hold them.
+                    if copied_waits && matches!(w2 >> KIND_SHIFT, CONSTANT | PLACED) {
+                        out.wait.push(index);
                         continue;
                     }
                     out.make.push(index);
-                    out.kinds[if samplers {
-                        3
-                    } else if word(0) != VIEW_TAG {
-                        0
-                    } else if word(2) >> KIND_SHIFT == 0 {
-                        1
-                    } else {
-                        2
-                    }] += 1;
+                    out.kinds[if w2 >> KIND_SHIFT == 0 { 1 } else { 2 }] += 1;
                 }
             }
             out

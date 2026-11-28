@@ -118,9 +118,37 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (of the card's memory, with [`on_card`]), scaled by
+/// system RAM tier and dropped to 0 when host memory is pressured.
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if crate::residency::critical_commit() || crate::residency::pressured() {
+        return 0;
+    }
+    if on_card() {
+        match crate::residency::ram_tier() {
+            crate::residency::RamTier::Low => 64 << 20,
+            crate::residency::RamTier::Mid => 128 << 20,
+            crate::residency::RamTier::High => 256 << 20,
+        }
+    } else {
+        match crate::residency::ram_tier() {
+            crate::residency::RamTier::Low => 128 << 20,
+            crate::residency::RamTier::Mid => 256 << 20,
+            crate::residency::RamTier::High => 768 << 20,
+        }
+    }
+}
+
+/// Drops all idle send upload buffers on memory pressure or OOM recovery.
+pub(crate) fn trim() {
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *spare)
+    };
+    drop(freed);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

@@ -83,6 +83,7 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        drop_untranslated(&self.words);
         self.words.clear();
     }
 
@@ -217,16 +218,46 @@ fn gate() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_GATE").is_none_or(|v| v != "0"))
 }
 
+/// Share of dynamic descriptor slots (percent, 0 to 90) kept free while
+/// submitted lists are still translated (`VICTORY_THIN_GATE_PERCENT`).
+/// Previously hardcoded at five eighths (`62.5%` = `163,840` of `262,144`),
+/// which parked ~158 lists/frame and stalled submissions ~17-25 ms even while
+/// 115k-135k dynamic slots stayed free; three eighths (`37.5%` = `98,304`)
+/// still reserves nearly 100k slots for first lists without false stalls.
+fn gate_pending_percent() -> Option<u32> {
+    static PCT: OnceLock<Option<u32>> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("VICTORY_THIN_GATE_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|p| p.min(90))
+    })
+}
+
 /// Whether a recording is held back: `first`, it is of the lists sent next;
 /// `free` of `all` dynamic descriptor slots are free; `pending`, submitted
 /// lists are not translated yet. The others leave those a quarter of the
-/// slots, and five eighths while any of them is still translated (a frame
-/// took up to 140,000 of 262,144 at 11,500 draws, run 413).
+/// slots, and three eighths while any of them is still translated (or
+/// `VICTORY_THIN_GATE_PERCENT` if set).
 fn gated(first: bool, free: u32, all: u32, pending: bool) -> bool {
+    gated_at(first, free, all, pending, gate_pending_percent())
+}
+
+fn gated_at(first: bool, free: u32, all: u32, pending: bool, pending_percent: Option<u32>) -> bool {
     if first || all == 0 {
         return false;
     }
-    free < all / 4 || (pending && free < all / 8 * 5)
+    if free < all / 4 {
+        return true;
+    }
+    if !pending {
+        return false;
+    }
+    let floor = match pending_percent {
+        Some(pct) => (u64::from(all) * u64::from(pct) / 100) as u32,
+        None => all * 3 / 8,
+    };
+    free < floor
 }
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -405,13 +436,49 @@ impl Drop for Recording {
     }
 }
 
+/// Drops boxed `UPLOAD` and `EXTERNAL` payloads owned by an untranslated chunk
+/// before its word buffer is cleared or dropped.
+fn drop_untranslated(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let next = i + 1 + len;
+        if let Some(&ptr) = stream.get(i + 1) && next <= stream.len() {
+            if op == UPLOAD {
+                // SAFETY: `Box::into_raw` created in `allocate_upload` and never translated.
+                drop(unsafe { Box::from_raw(ptr as *mut Upload) });
+            } else if op == EXTERNAL {
+                // SAFETY: `Box::into_raw` created in `put_external` and never translated.
+                drop(unsafe { Box::from_raw(ptr as *mut super::External) });
+            }
+        }
+        i = next.max(i + 1);
+    }
+}
+
 fn give_back(streams: Vec<Vec<u64>>) {
+    for stream in &streams {
+        drop_untranslated(stream);
+    }
     let mut words = held(&WORDS);
     for mut s in streams {
         if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
             s.clear();
             words.push(s);
         }
+    }
+}
+
+/// Drops idle cached word streams on host memory pressure or OOM recovery.
+pub(crate) fn trim_words(all: bool) {
+    let Ok(mut words) = WORDS.try_lock() else {
+        return;
+    };
+    if all {
+        words.clear();
+        words.shrink_to_fit();
+    } else if words.len() > 64 {
+        words.truncate(64);
     }
 }
 
@@ -428,7 +495,20 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| {
+            let topo = crate::cores::topology();
+            if topo.fast <= 12 {
+                6usize
+            } else if topo.total <= 20 {
+                8
+            } else {
+                10
+            }
+        })
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
@@ -1081,11 +1161,16 @@ mod tests {
         // The others: under a quarter free, always.
         assert!(gated(false, all / 4 - 1, all, false));
         assert!(!gated(false, all / 4, all, false));
-        // While submitted lists are still translated: under five eighths.
-        assert!(gated(false, all / 8 * 5 - 1, all, true));
-        assert!(!gated(false, all / 8 * 5, all, true));
-        // A frame of 140,000 slots fits in what is left to the first lists.
-        assert!(all / 8 * 5 >= 140_000);
+        // While submitted lists are still translated: under three eighths by default.
+        assert!(gated(false, all * 3 / 8 - 1, all, true));
+        assert!(!gated(false, all * 3 / 8, all, true));
+        // Over 98,000 slots still stay reserved for the first lists.
+        assert!(all * 3 / 8 >= 98_000);
+        // Custom percentage thresholds (`VICTORY_THIN_GATE_PERCENT`).
+        assert!(!gated_at(false, all / 4, all, true, Some(0)));
+        assert!(gated_at(false, all / 4 - 1, all, true, Some(0)));
+        assert!(gated_at(false, (u64::from(all) * 50 / 100) as u32 - 1, all, true, Some(50)));
+        assert!(!gated_at(false, (u64::from(all) * 50 / 100) as u32, all, true, Some(50)));
     }
 
     /// A recording held back is put aside once, stays scheduled, and is
@@ -1167,7 +1252,13 @@ mod tests {
         let s = std::mem::take(&mut f.words);
         assert_eq!(translate(std::ptr::null(), &s, || false), (1, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
-        f.recording = None;
+        // Untranslated closures in Front and dropped Recording chunks are reclaimed without running.
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        let r = Arc::new(Recording::new(0));
+        held(&r.inner).chunks.push_back(vec![EXTERNAL | (1 << 16), Box::into_raw(Box::new(make())) as u64]);
+        drop(r);
+        drop(f);
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 5));
     }
 
     /// A view's record is the one at the call, also if its slot is written

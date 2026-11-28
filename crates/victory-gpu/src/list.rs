@@ -314,6 +314,48 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+#[cfg(windows)]
+fn idle_limit() -> (usize, u64) {
+    if crate::residency::critical_commit() {
+        return (0, 0);
+    }
+    if crate::residency::pressured() {
+        return (64, 32 << 20);
+    }
+    match crate::residency::ram_tier() {
+        crate::residency::RamTier::Low => (128, 64 << 20),
+        crate::residency::RamTier::Mid => (256, 128 << 20),
+        crate::residency::RamTier::High => IDLE_MOST,
+    }
+}
+
+/// Reclaims idle command lists and allocators on host memory pressure or OOM recovery.
+#[cfg(windows)]
+pub(crate) fn trim_idle(all: bool) {
+    let Ok(mut idle) = IDLE.try_lock() else {
+        return;
+    };
+    if idle.0.is_empty() {
+        return;
+    }
+    let gone: Vec<Idle> = if all {
+        idle.1 = 0;
+        std::mem::take(&mut idle.0)
+    } else {
+        let keep = idle_limit().0;
+        let remove = idle.0.len().saturating_sub(keep).max(idle.0.len() / 2);
+        let drained: Vec<Idle> = idle.0.drain(..remove).collect();
+        idle.1 -= drained.iter().map(|i| i.1).sum::<u64>();
+        drained
+    };
+    let count = gone.len() as u64;
+    if count > 0 {
+        TRIMMED_LISTS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    }
+    drop(idle);
+    drop(gone);
+}
+
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patch 13 (and the idle trim of its base).
 
@@ -387,7 +429,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let limit = idle_limit();
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= limit.0 {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();
             continue;
@@ -397,7 +440,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < limit.0 && idle.1 + bytes <= limit.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;

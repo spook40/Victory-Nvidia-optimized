@@ -3549,6 +3549,9 @@ impl HostHeap {
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
             self.note_room();
+            if given > 0 {
+                crate::list::thin::moved();
+            }
         }
     }
 
@@ -6211,8 +6214,12 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU here
         };
-        let memory = vec![0u64; 1 << 13];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let memory = vec![0u64; 1 << 14];
+        let mut start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // Ensure `(start + 8) - window_base` is never accidentally a multiple of 456.
+        if !off_elements((start % (1 << 22)) + 8, 456, false, 0) {
+            start += 4096;
+        }
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {

@@ -203,9 +203,12 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
         return (16, 512);
     };
     let budget_mb = budget_bytes >> 20;
+    const EIGHT_HALF_GIB_MB: u64 = 8704;
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
-    if budget_mb <= TWELVE_GIB_MB {
+    if budget_mb <= EIGHT_HALF_GIB_MB {
+        (16, (budget_mb * 14 / 100).clamp(512, 1280))
+    } else if budget_mb <= TWELVE_GIB_MB {
         (16, (budget_mb * 18 / 100).clamp(512, 2048))
     } else if budget_mb < TWENTY_GIB_MB {
         (4, 3072)
@@ -523,7 +526,8 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
         Some(mb) if mb >= 20 * 1024 => (mb / 5).min(4096),
         Some(mb) if mb > 12 * 1024 => (mb * 21 / 100).clamp(2048, 3072),
-        Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        Some(mb) if mb > 8704 => (mb * 9 / 100).min(1024),
+        Some(mb) if mb >= 6656 => (mb * 6 / 100).clamp(256, 512),
         _ => 0,
     }
 }
@@ -1785,7 +1789,14 @@ fn wide_threads() -> usize {
         tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
         Some(n)
     });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    asked.unwrap_or_else(|| {
+        let topo = crate::cores::topology();
+        if topo.hybrid {
+            (topo.fast / 2).clamp(2, 8)
+        } else {
+            (topo.total * 3 / 8).clamp(2, 8)
+        }
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -3399,7 +3410,28 @@ pub(crate) fn let_go_idle() {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
-    for shadow in gone {
+    let mut exact_gone: Vec<Arc<Shadow>> = Vec::new();
+    if let Ok(mut guard) = EXACT.try_lock() {
+        let (_, map) = &mut *guard;
+        if !map.is_empty() {
+            let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+            let mut keys: Vec<(u64, u64)> = map
+                .iter()
+                .filter(|(_, (s, _))| {
+                    Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            for key in keys.drain(..) {
+                if let Some((shadow, _)) = map.remove(&key) {
+                    exact_gone.push(shadow);
+                }
+            }
+        }
+    }
+    for shadow in gone.into_iter().chain(exact_gone) {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         // Nothing runs now and nothing names it: freed at once unless a
@@ -6118,7 +6150,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         return Some(shadow.clone());
     }
-    if map.len() >= MANY {
+    let max_kept = match crate::residency::ram_tier() {
+        crate::residency::RamTier::Low => 64,
+        crate::residency::RamTier::Mid => 128,
+        crate::residency::RamTier::High => MANY,
+    };
+    if map.len() >= max_kept {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
         map.retain(|_, (shadow, used)| {
@@ -6204,11 +6241,12 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        // Unknown (WARP / query failure): the old baseline. <= 12 GiB: 18% of
-        // the budget, 512 to 2048 MiB.
+        // Unknown (WARP / query failure): the old baseline. <= 8.5 GiB: 14%,
+        // <= 12 GiB: 18% of the budget, 512 to 2048 MiB.
         assert_eq!(default_card_limits_mb(None), (16, 512));
         assert_eq!(default_card_limits_mb(Some(2 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1474));
+        assert_eq!(default_card_limits_mb(Some(7100 * MIB)), (16, 994));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1146));
         assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2021));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 2048));
 
@@ -6237,7 +6275,8 @@ mod window_tests {
         const MIB: u64 = 1 << 20;
         assert_eq!(super::default_window_card_mb(None), 0);
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
-        assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
+        assert_eq!(super::default_window_card_mb(Some(7100 * MIB)), 426);
+        assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 491);
         assert_eq!(super::default_window_card_mb(Some(11229 * MIB)), 1010);
         assert_eq!(super::default_window_card_mb(Some(15293 * MIB)), 3072);
         assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 4096);

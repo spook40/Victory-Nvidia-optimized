@@ -52,12 +52,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
+        let staging_kept = match crate::residency::ram_tier() {
+            crate::residency::RamTier::Low => 2,
+            crate::residency::RamTier::Mid => 4,
+            crate::residency::RamTier::High => STAGING_KEPT,
+        };
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure {
             1
         } else {
-            limit
+            limit.min(staging_kept)
         };
         pool.reclaim(tick, staging_limit, true);
     }
@@ -69,9 +74,33 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
+/// Immediately drops all completely empty idle upload staging blocks on OOM
+/// recovery using `try_lock` so callers holding `STAGING` cannot deadlock.
+pub(crate) fn emergency_trim_staging() {
+    let tick = now();
+    if let Ok(mut pool) = STAGING.try_lock() {
+        pool.reclaim(tick, 0, true);
+    }
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.reclaim(tick, SPARE, true);
+    }
+}
+
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => {
+            if budget <= 8704 * MIB {
+                4
+            } else if budget <= 12 * GIB + 512 * MIB {
+                8
+            } else if budget <= 20 * GIB {
+                16
+            } else {
+                32.min(SPARE_KEPT)
+            }
+        }
         _ => SPARE,
     }
 }
@@ -1169,9 +1198,13 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
+        const GIB: u64 = 1 << 30;
+        assert_eq!(spares(Some([8 * GIB, 8 * GIB / 2, 0, 0]), true), 4);
+        assert_eq!(spares(Some([12 * GIB, 6 * GIB, 0, 0]), true), 8);
+        assert_eq!(spares(Some([16 * GIB, 8 * GIB, 0, 0]), true), 16);
+        assert_eq!(spares(Some([24 * GIB, 10 * GIB, 0, 0]), true), 32);
+        assert_eq!(spares(Some([100 * GIB, 85 * GIB, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([16 * GIB, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
     }
 

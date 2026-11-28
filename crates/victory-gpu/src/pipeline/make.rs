@@ -507,7 +507,7 @@ fn slow_limit() -> usize {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            (worker_count_for_tier(None, crate::cores::topology().total, crate::residency::ram_tier()) / 4).max(1)
         }
     })
 }
@@ -517,7 +517,7 @@ fn slow_limit() -> usize {
 fn resolve_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        let workers = worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get()));
+        let workers = worker_count_for_tier(None, crate::cores::topology().total, crate::residency::ram_tier());
         (workers - workers / 4).max(1)
     })
 }
@@ -645,7 +645,17 @@ const SCREEN_WORKERS: usize = 2;
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        let slow = slow_limit();
+        let effective_slow = if slow == usize::MAX {
+            usize::MAX
+        } else if crate::residency::critical_commit() {
+            0
+        } else if crate::residency::pressured() {
+            1
+        } else {
+            slow
+        };
+        if let Some(p) = queue.pop(screens_only, effective_slow) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -653,12 +663,14 @@ fn next(screens_only: bool) -> Arc<Pending> {
 }
 
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
-/// 64), else two thirds of the logical processors, 2 to 16. They run below the
-/// title's own threads, and a cold cache queues hundreds at once.
+/// 64), else scaled by system RAM tier (`Low`: up to 4 to cap peak compiler
+/// commit spikes on 16 GB PCs; `Mid`: up to 8; `High`: two thirds up to 16).
+#[cfg(test)]
 fn worker_count(asked: Option<usize>, processors: usize) -> usize {
     worker_count_for(asked, processors, false)
 }
 
+#[cfg(test)]
 fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
@@ -667,17 +679,28 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
+fn worker_count_for_tier(asked: Option<usize>, processors: usize, tier: crate::residency::RamTier) -> usize {
+    match asked {
+        Some(n) => n.clamp(1, 64),
+        None => match tier {
+            crate::residency::RamTier::Low => (processors / 2).clamp(2, 4),
+            crate::residency::RamTier::Mid => (processors * 2 / 3).clamp(2, 8),
+            crate::residency::RamTier::High => (processors * 2 / 3).clamp(2, 16),
+        },
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count_for(
+        let workers = worker_count_for_tier(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
+            crate::cores::topology().total,
+            crate::residency::ram_tier(),
         );
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
@@ -759,6 +782,9 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+        assert_eq!(worker_count_for_tier(None, 16, crate::residency::RamTier::Low), 4);
+        assert_eq!(worker_count_for_tier(None, 24, crate::residency::RamTier::Mid), 8);
+        assert_eq!(worker_count_for_tier(None, 24, crate::residency::RamTier::High), 16);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

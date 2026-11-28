@@ -1998,7 +1998,15 @@ pub(crate) fn targets_to_come() -> u64 {
     targets_most().saturating_sub(targets_now())
 }
 
-/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` in bytes (3,072 MB; 0: none).
+fn default_targets_most_bytes(local_vram_budget: Option<u64>) -> u64 {
+    const MIB: u64 = 1 << 20;
+    match local_vram_budget {
+        Some(budget) => (budget / 100 * 26).clamp(768 * MIB, 3072 * MIB),
+        None => 2048 * MIB,
+    }
+}
+
+/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` in bytes (scaled by local VRAM up to 3,072 MB; 0: none).
 #[cfg(windows)]
 fn targets_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2006,7 +2014,8 @@ fn targets_most() -> u64 {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map(|mb| mb.min(8192) << 20)
+            .unwrap_or_else(|| default_targets_most_bytes(crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b)))
     })
 }
 
@@ -2164,16 +2173,27 @@ pub(crate) fn room_percent() -> u64 {
     })
 }
 
+#[cfg(any(windows, test))]
+fn default_room_line(budget: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    if budget <= 8704 * MIB {
+        budget / 100 * 84
+    } else {
+        line_for(budget)
+    }
+}
+
 /// The line [`room`] weighs the card's use against, in bytes of a budget
 /// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
-/// [`line_for`] it.
+/// `default_room_line(budget)` (`84%` on `<= 8.5 GiB` GPUs to prevent DXGI
+/// paging stutter, [`line_for`] on larger cards).
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
         budget / 100 * room_percent()
     } else {
-        line_for(budget)
+        default_room_line(budget)
     }
 }
 
@@ -5335,6 +5355,13 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+        // 8 GB tier defaults leave extra headroom against DXGI paging.
+        assert_eq!(super::default_room_line(7_100 * MIB), 7_100 * MIB / 100 * 84);
+        assert_eq!(super::default_room_line(10_600 * MIB), 9_832 * MIB);
+        // Render-target reserve scales with VRAM so 8 GB cards always settle cleanly.
+        assert_eq!(super::default_targets_most_bytes(Some(5_000 * MIB)), (5_000 * MIB / 100 * 26));
+        assert_eq!(super::default_targets_most_bytes(Some(2_000 * MIB)), 768 * MIB);
+        assert_eq!(super::default_targets_most_bytes(Some(16_000 * MIB)), 3_072 * MIB);
     }
 
     /// The room kept for render targets goes once the world's targets are
