@@ -13,28 +13,37 @@ Measured on **Windows 11, RTX 4070 Ti SUPER (16 GB VRAM), DLSS + 2x Frame Genera
 - **Eliminated multi-second pipeline-compile hitches:** `0` stalls >= 50 ms in cached gameplay (`13.0 FPS` worst window vs `1.8 FPS` / `7.85 s` stalls before).
 - **Zero regressions to visual/lighting fixes:** retains `VICTORY_AMBIENT`, `VICTORY_AMBIENT_SPECULAR`, `VICTORY_AMBIENT_AIR`, `VICTORY_WATER_LIGHT`, and the 512 MB rolling BVH page budget.
 
-### What This Fork Adds (`exp/perf-cpu-and-residency`)
+### What `Victory-NV` Adds
 
-1. **Non-blocking `pipeline::make` repeat-frame fallback** ([`pipeline/make.rs`](crates/victory-gpu/src/pipeline/make.rs))
-   - Lowers the non-screen frame wait budget from `500 ms` to **`80 ms`** (`VICTORY_PIPELINE_WAIT_MS` still overrides), while keeping the `10 s` screen/bake-pass budget (`VICTORY_SCREEN_WAIT_MS`) intact.
-   - Marks non-screen pipelines that exhaust a wait while compiling in the background so consecutive frames drop immediately without stalling until ready.
-2. **CPU copy, upload & submission-thread (`submit_busy`) reductions**
-   - [`shadow.rs`](crates/victory-gpu/src/shadow.rs): `Shadow::take` batches `copy_mapped` reads up to `64 KiB` using reusable thread-local buffers, AVX2-accelerated `word_runs` diffing, and coalesced card dirty range updates.
-   - [`host/send.rs`](crates/victory-gpu/src/host/send.rs): pre-counts long vs short runs in `send::take`, skips unnecessary `Vec` allocations, and runs scatter-pair encoding inline for small batches.
-   - [`host.rs`](crates/victory-gpu/src/host.rs): `card_ahead` / `relay_card_back` caches bound GPU SRV/UAV addresses across consecutive shadow runs, coalesces declared spans in place without per-shadow allocations, reuses the `flags` buffer, and fast-skips piece binary searches when nothing is flagged.
-   - [`descriptor.rs`](crates/victory-gpu/src/descriptor.rs): `sync_heaps` runs small (`<= 1` job) passes inline and merges multi-worker passes through a single shared mutex.
-   - [`watch.rs`](crates/victory-gpu/src/watch.rs) & [`host.rs`](crates/victory-gpu/src/host.rs): reduces lock contention in `nothing_new`, coalesces `mapped()` ranges, pools transient upload memory, and skips blocking staging residency stalls.
-3. **16 GB VRAM budget tuning & launcher/F1 updates**
-   - Supports scaling VRAM card copies and windows (`VICTORY_CARD_WINDOWS_MB`, `VICTORY_CARD_BUFFERS_MB`, `VICTORY_WINDOWS_LATE`, `VICTORY_TEXTURE_ROOM_PERCENT`).
-   - Includes the integrated `victory play` launcher, F1 settings menu, F3 live stats panel, `victory warm` pipeline pre-warmer, Windows 10/11 Agility SDK auto-matching, DSP mono-convolution audio, and DualSense/DualShock 4 support.
+1. **Community Input, Display & Quality-of-Life (`victory.exe` & `F1` menu)**
+   - **Mouse & Keyboard + Live F1 Rebinding:** Toggle Mouse & Keyboard directly in `F1` and customize key bindings / look sensitivity live without losing controller support.
+   - **Console Profiles Down to 540p:** Supports `SERIES X` (`1440p` / `1080to1440` / `4k`) and `SERIES S` (`1080` / `720` / `626` / `540`) profiles, plus DLSS presets (`DLAA` through `Performance`, model K default), shared cross-build `%LOCALAPPDATA%\victory\data` saves, and Windows 10/11 Agility SDK auto-matching.
+   - **Opt-In Frame Generation (`--framegen` / `--framegen-ready`):** Supports `2x`–`6x` DLSS Frame Generation (`MFG Unlocker` optional for RTX 20/30) with an `F1` restart notice; `victory.exe play` keeps Frame Gen off unless requested or saved in `F1`, while `Play.cmd` enables `2x` by default on `12 GB+` RTX 40/50 GPUs with > 20 GB system RAM.
+   - **Experimental Ray Tracing (`RAY TRACING (BVH)`) OFF by Default:** Avoids trapping 8–12 GB GPUs at ~3–6 FPS; toggle on in `F1` (`SAVE AND RESTART NOW`) when testing BVH ray tracing.
+
+2. **Issue #4 Submission Thread & Descriptor Sync Fixes**
+   - [`list/thin.rs`](crates/victory-gpu/src/list/thin.rs) & [`descriptor/host.rs`](crates/victory-gpu/src/descriptor/host.rs): lowers the `VICTORY_THIN_GATE` pending dynamic descriptor reserve from `5/8` (`163,840` free) to **`3/8` (`98,304` free; configurable via `VICTORY_THIN_GATE_PERCENT`)**, eliminating false list parking and `16–25 ms/frame` submission-thread stalls while still holding ~100k slots in reserve; wakes parked translators immediately when `HostHeap::release` returns dynamic slots.
+   - [`descriptor.rs`](crates/victory-gpu/src/descriptor.rs): removes cross-core atomic contention inside `sync_heaps` and hoists per-heap sync state out of hot record loops.
+
+3. **16 GB+ System RAM Hardening, Leak Fixes & OOM Recovery**
+   - [`residency.rs`](crates/victory-gpu/src/residency.rs), [`pool.rs`](crates/victory-gpu/src/pool.rs), [`ahead.rs`](crates/victory-gpu/src/ahead.rs), [`host.rs`](crates/victory-gpu/src/host.rs), [`pipeline/make.rs`](crates/victory-gpu/src/pipeline/make.rs): adds 3-tier system RAM scaling (`Low` `<= 20 GiB` for 16 GB PCs, `Mid` `21–32 GiB`, `High` `> 32 GiB`).
+   - Fixes a [`pool.rs`](crates/victory-gpu/src/pool.rs) staging-pool leak where idle mapped upload blocks could retain up to 64 blocks instead of capping to `2 / 4 / 8` by RAM tier; reclaims untranslated boxed chunk allocations in [`list/thin.rs`](crates/victory-gpu/src/list/thin.rs); replaces `std::mem::forget` overlay buffer leaks in [`host/panel.rs`](crates/victory-gpu/src/host/panel.rs) and [`host/menu.rs`](crates/victory-gpu/src/host/menu.rs) with deferred retirement (`host::retire`); and adds pressure/idle trim hooks across [`host/send.rs`](crates/victory-gpu/src/host/send.rs), [`list.rs`](crates/victory-gpu/src/list.rs), [`shadow.rs`](crates/victory-gpu/src/shadow.rs), and [`host.rs`](crates/victory-gpu/src/host.rs).
+   - Caps background pipeline worker concurrency on 16 GB PCs (`<= 4` workers) and throttles speculative slow shader builds during OS commit pressure, with immediate `emergency_trim()` + one-shot `E_OUTOFMEMORY` retry on host upload, shared, and read-back allocations.
+
+4. **8 GB / 12 GB / 16 GB / 24+ GB VRAM Scaling**
+   - [`resource.rs`](crates/victory-gpu/src/resource.rs): scales `targets_most()` dynamically (`26%` of DXGI local VRAM budget, `768 MiB – 3,072 MiB`) instead of a hardcoded `3,072 MiB` reserve that starved texture streaming / black-screened 8 GB GPUs, and reserves tighter texture headroom (`84%`) on `<= 8.5 GiB` budgets unless `VICTORY_TEXTURE_ROOM_PERCENT` is explicitly set.
+   - [`shadow.rs`](crates/victory-gpu/src/shadow.rs) & [`pool.rs`](crates/victory-gpu/src/pool.rs): adds dedicated 8 GB (`~6.6–8.5 GiB` DXGI budget) card/window shadow tiers and caps idle `64 MiB` texture heap blocks by VRAM (`4 / 8 / 16 / 32`).
+
+5. **Intel & AMD CPU Topology Scaling**
+   - [`cores.rs`](crates/victory-gpu/src/cores.rs), [`land.rs`](crates/victory-gpu/src/land.rs), [`list/thin.rs`](crates/victory-gpu/src/list/thin.rs), [`shadow.rs`](crates/victory-gpu/src/shadow.rs), [`pipeline/make.rs`](crates/victory-gpu/src/pipeline/make.rs): queries Windows processor efficiency classes (`Topology { total, fast, hybrid }`) so hybrid Intel (P+E cores) and homogeneous AMD Ryzen CPUs (6 to 16+ cores) size `thin`, `land`, `under`, `records`, `views`, `wide`, and pipeline worker pools without oversubscribing P-cores.
 
 ---
 
 ## Requirements
 
-- **OS:** Windows 10 or Windows 11 (x64), SSD, 32 GB+ system RAM recommended
-- **CPU:** x86_64 with **AVX2** support
-- **GPU:** NVIDIA GeForce RTX with an up-to-date driver (**RTX 40+** for official DLSS Frame Generation with Hardware-Accelerated GPU Scheduling enabled; **12–16 GB+ VRAM** recommended for higher quality presets)
+- **OS:** Windows 10 or Windows 11 (x64), SSD, **16 GB RAM minimum** (**32 GB+ recommended**) — automatic memory-pressure trimming and commit recovery run on 16 GB systems; see [docs/windows-memory.md](docs/windows-memory.md) for paging file tips
+- **CPU:** x86_64 with **AVX2** support (Intel & AMD topology auto-scaled)
+- **GPU:** NVIDIA GeForce RTX with an up-to-date driver (**8 GB VRAM minimum** with auto-scaled reserves; **12–16 GB+ VRAM** recommended for Series X 1440p + DLSS Frame Generation; **RTX 40+** for official FG)
 - **Build tools:** [Rust (`rustup`)](https://rustup.rs) (the repo pins `1.98.1` in [rust-toolchain.toml](rust-toolchain.toml)) and Visual Studio Build Tools (**Desktop development with C++**)
 - **Game files:** your own dump of the title's Xbox Series build `v1.0.2.1` containing `game_scarlett_master.exe`
 
@@ -73,7 +82,27 @@ The compiled executable is created at `target\release\victory.exe`.
 
 ## How to Run
 
-### Option 1: Direct Binary (`victory.exe play`) — Recommended
+### Option 1: Unified Smart Launcher (`Play.cmd`) — Recommended for First-Time & Daily Runs
+
+Double-click [`Play.cmd`](Play.cmd) in the repository folder (or run it in PowerShell):
+
+```powershell
+.\Play.cmd
+```
+
+Useful shortcuts:
+
+```powershell
+.\Play.cmd check     # Inspect detected CPU/RAM/GPU/VRAM and chosen hardware profile
+.\Play.cmd preload   # Run full first-time shader preload + background pipeline warm-up
+```
+
+What [`Play.cmd`](Play.cmd) / [`scripts/play-nv.ps1`](scripts/play-nv.ps1) does automatically:
+- **Hardware-aware profile:** Detects your CPU, system RAM (`16 / 32 / 64+ GB`), and NVIDIA RTX GPU + VRAM (`nvidia-smi` / WMI) to initialize optimal settings (`Series S` + DLSS Balanced/Quality + FG off on `<= 9 GB` VRAM or `<= 20 GB` RAM; `Series X` 1080->1440p + Quality + 2x FG on 12 GB RTX 40/50; `Series X` Native 1440p + Quality + 2x FG on 16+ GB RTX 40/50). Existing edits in `%LOCALAPPDATA%\victory\victory-settings.txt` are **never overwritten** unless you pass `-ResetSettings`.
+- **One-click prerequisites & save backups:** Builds `target\release\victory.exe` if missing/updated, fetches Windows 10 Agility SDK or NVIDIA Streamline DLSS once when needed, and backs up `%LOCALAPPDATA%\victory\data\7952987A` (keeping the latest 5 backups).
+- **First-time shader preload + per-launch `--used` warming:** On a fresh setup, translates shaders (`victory shaders`), runs up to a `60s` minimized background capture (skip cleanly or shorten via `-BootWarmSeconds` / `-SkipBootWarm`) to discover initial prologue pipelines, packs them with `victory preload`, and on every later launch runs a quick `victory warm --used` pass before starting.
+
+### Option 2: Direct Binary (`victory.exe play`)
 
 ```powershell
 .\target\release\victory.exe play "D:\Games\MyDump\game_scarlett_master.exe"
@@ -81,30 +110,16 @@ The compiled executable is created at `target\release\victory.exe`.
 
 *(You can also copy `target\release\victory.exe` next to `game_scarlett_master.exe` and double-click it.)*
 
-- **One-time 30-second warm-up restart:** On the very first launch of a newly built `victory.exe`, it automatically sets `VICTORY_WARMUP_RESTART=30`, restarts once 30 seconds after entering the game world, and saves a mark under `%LOCALAPPDATA%\victory\warmed\`. Later starts launch directly without restarting.
+- **One-time 10-second warm-up restart:** On the very first launch of a newly built `victory.exe`, it automatically restarts once 10 seconds after entering the game world and saves a mark under `%LOCALAPPDATA%\victory\warmed\`. Later starts launch directly without restarting.
 - **In-game hotkeys:**
-  - **`F1`**: Settings menu (`Up`/`Down` select, `Left`/`Right` change, `Enter` apply/save)
+  - **`F1`**: Settings menu (`Up`/`Down` select, `Left`/`Right` change, `Enter` apply/save, including Mouse & Keyboard bindings)
   - **`F3`**: Live stats overlay (`FPS`, `FRAME GEN`, `DRAWS`, `SUBMIT BUSY`, `GPU BUSY`, `IDLE BEHIND US`, VRAM/RAM)
 - **Logs, saves & settings location:** Kept outside the game folder under `%LOCALAPPDATA%\victory\`:
   - Logs: `%LOCALAPPDATA%\victory\logs\victory-nvidia-play-*.log`
   - Saved F1 overrides: `%LOCALAPPDATA%\victory\victory-settings.txt`
   - Saves: `%LOCALAPPDATA%\victory\data`
 
-### Option 2: PowerShell Launcher (`scripts\play-nvidia.ps1`)
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe "D:\Games\MyDump\game_scarlett_master.exe" -FrameGen
-```
-
-Useful launcher flags (`play-foxhound.ps1`): `-SeriesS`, `-Res 1440|1080to1440|4k`, `-Dlss off|dlaa|quality|balanced|performance`, `-FrameGen`, `-FrameGenX 2..6`, `-Fps 1000|120|60|30`, `-Preload`, `-More @{...}`.
-
-### Optional: Pre-Warm Used Pipelines
-
-To pre-compile pipelines previously recorded across your runs before launching (avoids in-world pipeline compilation drops):
-
-```powershell
-.\target\release\victory.exe warm --used
-```
+*(Pre-warming manually: `.\target\release\victory.exe warm --used`.)*
 
 ---
 
@@ -157,10 +172,10 @@ If you want maximum frame rate stability on heavy scenes:
 
 ## Troubleshooting & Notes
 
-- **Black/slow first launch (~14 FPS):** Let the automatic 30-second warm-up finish and auto-restart once after rebuilding `victory.exe`.
+- **Black/slow first launch (~14 FPS with Frame Gen):** Let the automatic 10-second in-world warm-up finish and auto-restart once after rebuilding `victory.exe`.
 - **`SAVE AND RESTART NOW` leaves a background process:** If restarting from F1 hangs or fails to close cleanly, close the game normally and launch again.
 - **Shader/VRAM issues after editing settings:** Delete `%LOCALAPPDATA%\victory\victory-settings.txt` to reset to built-in launcher defaults.
-- **More documentation:** See [docs/architecture.md](docs/architecture.md), [docs/findings.md](docs/findings.md), [docs/dlss.md](docs/dlss.md), [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md), and [docs/README-foxhound.md](docs/README-foxhound.md).
+- **More documentation:** See [docs/windows-memory.md](docs/windows-memory.md), [docs/architecture.md](docs/architecture.md), [docs/findings.md](docs/findings.md), [docs/dlss.md](docs/dlss.md), [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md), and [docs/README-foxhound.md](docs/README-foxhound.md).
 
 ---
 
