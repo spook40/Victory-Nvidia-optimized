@@ -88,8 +88,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
-    // Ray tracing + water light + dynamic wait + pool fullness (victory-fork)
-    ("VICTORY_BVH_BUILDER", "1"),
+    // Water light + dynamic wait + pool fullness (ray tracing off by default; F1 toggles it)
     ("VICTORY_DYNAMIC_WAIT", "1"),
     ("VICTORY_WATER_LIGHT", "1"),
     ("VICTORY_POOL_FULLEST", "0"),
@@ -297,10 +296,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             _ => {}
         }
     }
-    let mut framegen_x = None;
+    let (mut dlss_on, mut framegen_x) = (false, None);
     if dlss != "off"
         && let Some(dir) = streamline
     {
+        dlss_on = true;
         set("VICTORY_DLSS", "1");
         set("VICTORY_DLSS_MODE", dlss);
         set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
@@ -897,14 +897,14 @@ mod tests {
         }
         let exe = Path::new(r"C:\Games\GTA VI's\game_scarlett_master.exe");
         let first = [
-            "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
+            "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
             "VICTORY_X=a b", "--preload",
         ];
         let o = Line::try_parse_from(first).unwrap().play;
         let args = restart_args(&o, exe);
         assert_eq!(
             args,
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
+            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
         );
         // Read back as PowerShell reads it: the same options again, and no preload.
         let mut words: Vec<String> = Vec::new();
@@ -928,7 +928,7 @@ mod tests {
         let plain = Line::try_parse_from(["x"]).unwrap().play;
         assert_eq!(
             restart_args(&plain, exe),
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
+            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fps 1000"
         );
     }
 
