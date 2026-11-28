@@ -1,17 +1,17 @@
 # Unified smart setup and launcher for Victory-Nvidia-optimized (Victory-NV).
 # Run via Play.cmd in the repository root, or directly:
-#   .\scripts\play-nv.ps1                       Auto-detect hardware, warm pipelines, and launch
-#   .\scripts\play-nv.ps1 -Check                Show detected CPU/RAM/GPU, chosen profile, and cache status
-#   .\scripts\play-nv.ps1 -FirstTime            Re-run full shader preload + background pipeline capture
-#   .\scripts\play-nv.ps1 -ResetSettings        Regenerate initial hardware-matched F1 settings
-#   .\scripts\play-nv.ps1 -Fullscreen           Make the game window borderless fullscreen automatically
+#   .\Play.cmd                                 Auto-detect hardware, warm --used, and launch
+#   .\Play.cmd check                           Show detected CPU/RAM/GPU, profile, and cache status
+#   .\Play.cmd preload                         Run full shader preload + background discovery + library build
+#   .\Play.cmd -Help                           Show all supported options
 param(
     [string]$Exe = '',
+    [switch]$Help,
     [switch]$Check,
     [switch]$FirstTime,
     [switch]$SkipPreload,
     [switch]$NoWarm,
-    [int]$BootWarmSeconds = 60,
+    [ValidateRange(0, 600)][int]$BootWarmSeconds = 60,
     [switch]$SkipBootWarm,
     [switch]$Rebuild,
     [switch]$NoBuild,
@@ -27,11 +27,57 @@ param(
     [string[]]$Set = @()
 )
 
+if ($Help) {
+    Write-Host @'
+Victory-NV Unified Smart Launcher (Play.cmd / scripts\play-nv.ps1)
+
+Usage:
+  .\Play.cmd                         Auto-detect hardware, warm --used, and launch
+  .\Play.cmd check                   Inspect CPU/RAM/GPU tier, F1 file, SDK, and caches
+  .\Play.cmd preload                 Run full first-time shader preload + library pack
+  .\Play.cmd [options]               Pass any options below directly
+
+Options:
+  -Exe <path>            Path to game_scarlett_master.exe or its folder
+  -Check                 Show hardware check & cache status without launching
+  -FirstTime             Run full shaders + background pipeline discovery + preload
+  -SkipPreload           Skip first-time setup and launch right away (runs warm --used)
+  -BootWarmSeconds <N>   Max seconds for background boot capture on fresh cache (default 60)
+  -SkipBootWarm          Skip background boot capture during setup
+  -NoWarm                Skip per-run `victory warm --used`
+  -Rebuild / -NoBuild    Force Cargo release rebuild / skip build check
+  -ResetSettings         Overwrite victory-settings.txt with hardware-matched defaults
+  -NoBackup              Skip backing up %LOCALAPPDATA%\victory\data\7952987A
+  -Fullscreen            Make the game window borderless fullscreen
+  -SeriesS               Use Series S console profile (when not overridden in F1)
+  -Res <mode>            auto | 1440 | 1080to1440 | 4k
+  -Dlss <mode>           auto | off | dlaa | quality | balanced | performance
+  -FrameGen <mode>       auto | off | 2 | 3 | 4 | 5 | 6
+  -Fps <1..1000>         Frame rate cap (default 1000 = uncapped)
+  -Set "K=V","K2=V2"     Override any VICTORY_* switch for this session
+'@
+    exit 0
+}
+
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
+$tomlPath = Join-Path $repo 'victory.toml'
+
+function Read-TomlPath([string]$Key) {
+    if (-not (Test-Path -LiteralPath $tomlPath)) { return $null }
+    foreach ($line in Get-Content -LiteralPath $tomlPath) {
+        if ($line -match "^\s*$Key\s*=\s*'([^']+)'" -or $line -match "^\s*$Key\s*=\s*`"([^`"]+)`"") {
+            return $Matches[1]
+        }
+    }
+    return $null
+}
+
 $localHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
-$cacheDir = if ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { Join-Path $localHome 'cache' }
-$dataDir = if ($env:VICTORY_DATA_DIR) { $env:VICTORY_DATA_DIR } else { Join-Path $localHome 'data' }
+$tomlCache = Read-TomlPath 'cache_dir'
+$tomlData = Read-TomlPath 'data_dir'
+$cacheDir = if ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } elseif ($tomlCache) { $tomlCache } else { Join-Path $localHome 'cache' }
+$dataDir = if ($env:VICTORY_DATA_DIR) { $env:VICTORY_DATA_DIR } elseif ($tomlData) { $tomlData } else { Join-Path $localHome 'data' }
 $pipelinesDir = Join-Path $cacheDir 'pipelines'
 $victory = Join-Path $repo 'target\release\victory.exe'
 
@@ -47,21 +93,20 @@ function Test-GameDir([string]$Dir) {
 }
 
 function Find-GameExe {
-    if ($Exe -and (Test-Path -LiteralPath $Exe)) {
-        return (Resolve-Path -LiteralPath $Exe).Path
+    if ($Exe) {
+        if (Test-Path -LiteralPath $Exe -PathType Container) {
+            $cand = Join-Path (Resolve-Path -LiteralPath $Exe).Path 'game_scarlett_master.exe'
+            if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+        } elseif (Test-Path -LiteralPath $Exe -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $Exe).Path
+        }
     }
     if ($env:VICTORY_GAME_DIR -and (Test-GameDir $env:VICTORY_GAME_DIR)) {
         return (Join-Path $env:VICTORY_GAME_DIR 'game_scarlett_master.exe')
     }
-    $toml = Join-Path $repo 'victory.toml'
-    if (Test-Path -LiteralPath $toml) {
-        foreach ($line in Get-Content -LiteralPath $toml) {
-            if ($line -match "^\s*game_dir\s*=\s*'([^']+)'" -or $line -match '^\s*game_dir\s*=\s*"([^"]+)"') {
-                if (Test-GameDir $Matches[1]) {
-                    return (Join-Path $Matches[1] 'game_scarlett_master.exe')
-                }
-            }
-        }
+    $tomlGame = Read-TomlPath 'game_dir'
+    if ($tomlGame -and (Test-GameDir $tomlGame)) {
+        return (Join-Path $tomlGame 'game_scarlett_master.exe')
     }
     $txt = Join-Path $repo 'game_dir.txt'
     if (Test-Path -LiteralPath $txt) {
@@ -104,7 +149,8 @@ function Get-VramFallbackMb([string]$GpuName) {
     if ($GpuName -match 'RTX\s*5090') { return 32768 }
     if ($GpuName -match 'RTX\s*(3090|4090)') { return 24576 }
     if ($GpuName -match 'RTX\s*(4080|5080|5070\s*Ti|4070\s*Ti\s*SUPER)') { return 16384 }
-    if ($GpuName -match 'RTX\s*(5070|4070\s*Ti|4070|3080\s*Ti|3060(?!\s*Ti))') { return 12288 }
+    if ($GpuName -match 'RTX\s*(5070|4070|3080\s*Ti|3060(?!\s*Ti))') { return 12288 }
+    if ($GpuName -match 'RTX\s*2080\s*Ti') { return 11264 }
     if ($GpuName -match 'RTX\s*3080') { return 10240 }
     if ($GpuName -match 'RTX\s*(5060|4060|3070|3060\s*Ti|2080|2070|2060)') { return 8192 }
     return 8192
@@ -117,10 +163,11 @@ function Get-HardwareProfile {
 
     $gpuName = 'Unknown NVIDIA GPU'
     $vramMb = 8192
-    $nvidiaSmi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
-    if ($nvidiaSmi) {
+    $nvidiaSmiCmd = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
+    $nvidiaSmiPath = if ($nvidiaSmiCmd) { $nvidiaSmiCmd.Source } elseif (Test-Path -LiteralPath "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") { "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe" } else { $null }
+    if ($nvidiaSmiPath) {
         try {
-            $lines = & $nvidiaSmi.Source --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null
+            $lines = & $nvidiaSmiPath --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null
             $bestMb = -1
             foreach ($line in $lines) {
                 if ($line -match '^\s*(.+?)\s*,\s*(\d+)\s*$') {
@@ -145,7 +192,7 @@ function Get-HardwareProfile {
         }
     }
 
-    $supportsFg = ($gpuName -match 'RTX\s*[45]\d{3}')
+    $supportsFg = ($gpuName -match 'RTX\s*([45]\d{3}|[4-6]000\s*Ada|PRO\s*.*Blackwell)')
     $isRtx20Or30 = ($gpuName -match 'RTX\s*[23]\d{3}')
 
     if ($ramGb -le 20 -or $vramMb -le 9000) {
@@ -194,6 +241,8 @@ $useFg = if ($FrameGen -ne 'auto') { $FrameGen } else { $hw.DefaultFg }
 $gameExe = Find-GameExe
 $earlyFile = Join-Path $pipelinesDir 'early-pipelines.txt'
 $knownFile = Join-Path $pipelinesDir 'known-pipelines.bin'
+$knownShaders = Join-Path $pipelinesDir 'known-shaders.bin'
+$hostLib = Join-Path $pipelinesDir 'host-pipelines.bin'
 $earlyCount = if (Test-Path -LiteralPath $earlyFile) { (Get-Content -LiteralPath $earlyFile | Where-Object { $_.Trim() -ne '' }).Count } else { 0 }
 $menuFile = if ($env:VICTORY_MENU_FILE) { $env:VICTORY_MENU_FILE } else { Join-Path $localHome 'victory-settings.txt' }
 $hasMenuFile = Test-Path -LiteralPath $menuFile
@@ -203,6 +252,8 @@ $hasDlss = (Test-Path -LiteralPath (Join-Path $slDirLocal 'sl.interposer.dll')) 
 $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
 $isWin11 = [Environment]::OSVersion.Version.Build -ge 22000
 $hagsState = if ($hags -eq 2 -or ($null -eq $hags -and $isWin11)) { 'on' } else { 'off (Settings > System > Display > Graphics)' }
+$cachesReady = (Test-Path -LiteralPath $knownShaders) -and (Test-Path -LiteralPath $knownFile) -and (Test-Path -LiteralPath $hostLib) -and ($earlyCount -ge 10)
+$hostLibMb = if (Test-Path -LiteralPath $hostLib) { [int][math]::Round((Get-Item -LiteralPath $hostLib).Length / 1MB) } else { 0 }
 
 if ($Check) {
     Write-Host '=== Victory-NV Hardware & Setup Check ==='
@@ -217,6 +268,7 @@ if ($Check) {
     Write-Host "DLSS SDK:      $(if ($hasDlss) { 'present' } else { 'missing (auto-fetched on Play)' })"
     Write-Host "HAGS:          $hagsState"
     Write-Host "Used PipeBook: $earlyCount entries ($earlyFile)"
+    Write-Host "Host PipeLib:  $(if ($cachesReady) { "${hostLibMb} MB ready (Play.cmd skips full preload)" } else { "not fully built yet (Play.cmd will run first-time setup)" })"
     if ($hw.IsRtx20Or30) {
         Write-Host 'Note:          RTX 20/30 card detected. Keep Frame Gen off by default or enable MFG Unlocker in F1.'
     }
@@ -297,6 +349,9 @@ if ($ResetSettings -or -not $hasMenuFile) {
     Write-Step 'Settings' "Initialized hardware-matched F1 defaults in $menuFile"
 } else {
     Write-Step 'Settings' "Using your saved F1 settings in $menuFile (unchanged)"
+    if ($SeriesS -or $Res -ne 'auto' -or $Dlss -ne 'auto' -or $FrameGen -ne 'auto' -or $PSBoundParameters.ContainsKey('Fps')) {
+        Write-Step 'Note' 'Saved values in victory-settings.txt take priority over CLI profile flags (edit in F1, pass -Set, or pass -ResetSettings).'
+    }
 }
 
 # Ensure Windows 10 Agility SDK & NVIDIA DLSS Streamline are present
@@ -334,11 +389,9 @@ foreach ($item in $Set) { if ($item -match '=') { $playArgs += @('--set', $item)
 
 # [3/5] First-time setup: run only on fresh caches (missing shader/pipeline caches) or explicit -FirstTime (`Play.cmd preload`).
 # Rebuilds of victory.exe do NOT re-trigger full 88k preload; daily `warm --used` skips already-compiled pipelines via warm-done.txt.
-$knownShaders = Join-Path $pipelinesDir 'known-shaders.bin'
-$hostLib = Join-Path $pipelinesDir 'host-pipelines.bin'
 $setupMarker = Join-Path $localHome 'nv-setup-v1.done'
-$hasCaches = (Test-Path -LiteralPath $knownShaders) -and (Test-Path -LiteralPath $knownFile) -and (Test-Path -LiteralPath $hostLib) -and ($earlyCount -ge 10)
-$setupDone = $hasCaches -or (Test-Path -LiteralPath $setupMarker)
+$setupDone = $cachesReady -or (Test-Path -LiteralPath $setupMarker)
+$ranFullPreload = $false
 
 if ($FirstTime -or (-not $setupDone -and -not $SkipPreload)) {
     $prevPreloadJobs = $env:VICTORY_PRELOAD_JOBS
@@ -379,6 +432,7 @@ if ($FirstTime -or (-not $setupDone -and -not $SkipPreload)) {
         if ($LASTEXITCODE -ne 0) {
             Write-Step 'Warning' 'Preload stopped early; partial progress was saved and will resume next time.'
         } else {
+            $ranFullPreload = $true
             Set-Content -LiteralPath $setupMarker -Encoding UTF8 -Value $hw.GpuName
             Write-Step 'Setup 3/3' 'First-time shader & pipeline setup complete.'
         }
@@ -386,7 +440,7 @@ if ($FirstTime -or (-not $setupDone -and -not $SkipPreload)) {
         Pop-Location
         if ($setCompactJobs) { Remove-Item Env:VICTORY_PRELOAD_JOBS -ErrorAction SilentlyContinue }
     }
-} elseif ($hasCaches) {
+} elseif ($cachesReady) {
     if (-not (Test-Path -LiteralPath $setupMarker)) {
         Set-Content -LiteralPath $setupMarker -Encoding UTF8 -Value $hw.GpuName
     }
@@ -394,13 +448,13 @@ if ($FirstTime -or (-not $setupDone -and -not $SkipPreload)) {
 }
 
 # [4/5] Every run: pre-compile any newly seen pipelines from previous sessions using warm --used
-if (-not $NoWarm -and (Test-Path -LiteralPath $earlyFile)) {
+if (-not $NoWarm -and -not $ranFullPreload -and (Test-Path -LiteralPath $earlyFile)) {
     $earlyLines = (Get-Content -LiteralPath $earlyFile | Where-Object { $_.Trim() -ne '' }).Count
     if ($earlyLines -gt 0) {
-        $prevWarmJobs = $env:VICTORY_PRELOAD_JOBS
         $warmArgs = @('warm', '--used')
-        if ($hw.RamGb -le 20 -and -not $prevWarmJobs) { $warmArgs += @('--jobs', '4') }
-        Write-Step 'Warm' "Pre-compiling $earlyLines used pipelines (--used)..."
+        $warmJobs = if ($env:VICTORY_PRELOAD_JOBS) { $env:VICTORY_PRELOAD_JOBS } elseif ($hw.RamGb -le 20) { '4' } else { $null }
+        if ($warmJobs) { $warmArgs += @('--jobs', $warmJobs) }
+        Write-Step 'Warm' "Checking $earlyLines used pipelines (--used; skipping already-done)..."
         Push-Location $repo
         try {
             & $victory @warmArgs

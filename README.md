@@ -82,33 +82,64 @@ The compiled executable is created at `target\release\victory.exe`.
 
 ## How to Run
 
-### Option 1: Unified Smart Launcher (`Play.cmd`) — Recommended for First-Time & Daily Runs
+### Option 1: Unified Smart Launcher (`Play.cmd`) — Recommended
 
-Double-click [`Play.cmd`](Play.cmd) in the repository folder (or run it in PowerShell):
+Double-click [`Play.cmd`](Play.cmd) in the repository folder, or run it in PowerShell:
 
 ```powershell
 .\Play.cmd
 ```
 
-Useful shortcuts:
+All `Play.cmd` / [`scripts/play-nv.ps1`](scripts/play-nv.ps1) ways to run:
 
 ```powershell
-.\Play.cmd check     # Inspect detected CPU/RAM/GPU/VRAM and chosen hardware profile
-.\Play.cmd preload   # Run full first-time shader preload + background pipeline warm-up
+.\Play.cmd                                            # Auto-detect PC, warm --used, and launch
+.\Play.cmd check                                      # Inspect CPU/RAM/GPU tier, F1 file, SDK, & caches
+.\Play.cmd preload                                    # Run full shader preload + background discovery + library build
+.\Play.cmd -Help                                      # Print all launcher options
+.\Play.cmd -Exe "D:\Games\MyDump\game_scarlett_master.exe"  # Point at a specific dump & save victory.toml
+.\Play.cmd -Fullscreen                                # Make game window borderless fullscreen
+.\Play.cmd -SkipPreload                               # Skip first-time preload setup & launch immediately
+.\Play.cmd -BootWarmSeconds 90                        # Change background discovery duration during setup (or -SkipBootWarm)
+.\Play.cmd -NoWarm                                    # Skip per-run `victory warm --used`
+.\Play.cmd -Rebuild                                   # Force Release rebuild with `-C target-cpu=native` (or -NoBuild)
+.\Play.cmd -NoBackup                                  # Skip `%LOCALAPPDATA%\victory\data\7952987A` backup
+.\Play.cmd -ResetSettings                             # Regenerate hardware-matched defaults in victory-settings.txt
+.\Play.cmd -Set "VICTORY_THIN_GATE_PERCENT=30"        # Apply custom VICTORY_* switches for this session
 ```
+
+> **Note:** On a first run without `victory-settings.txt`, you can also pass `-SeriesS`, `-Res 1440|1080to1440|4k`, `-Dlss off|dlaa|quality|balanced|performance`, `-FrameGen off|2|3|4|5|6`, and `-Fps N` to seed initial profile values. Once `victory-settings.txt` exists, your saved **F1** edits always take priority unless you pass `-ResetSettings` or `-Set`.
 
 What [`Play.cmd`](Play.cmd) / [`scripts/play-nv.ps1`](scripts/play-nv.ps1) does automatically:
 - **Hardware-aware profile:** Detects your CPU, system RAM (`16 / 32 / 64+ GB`), and NVIDIA RTX GPU + VRAM (`nvidia-smi` / WMI) to initialize optimal settings (`Series S` + DLSS Balanced/Quality + FG off on `<= 9 GB` VRAM or `<= 20 GB` RAM; `Series X` 1080->1440p + Quality + 2x FG on 12 GB RTX 40/50; `Series X` Native 1440p + Quality + 2x FG on 16+ GB RTX 40/50). Existing edits in `%LOCALAPPDATA%\victory\victory-settings.txt` are **never overwritten** unless you pass `-ResetSettings`.
 - **One-click prerequisites & save backups:** Builds `target\release\victory.exe` if missing/updated, fetches Windows 10 Agility SDK or NVIDIA Streamline DLSS once when needed, and backs up `%LOCALAPPDATA%\victory\data\7952987A` (keeping the latest 5 backups).
 - **First-time shader preload + per-launch `--used` warming:** On a brand-new cache, translates shaders (`victory shaders`), runs up to a `60s` minimized background capture (skip or shorten via `-BootWarmSeconds` / `-SkipBootWarm`) to discover initial prologue pipelines, and packs them with `victory preload`. Once caches exist (`known-shaders.bin`, `known-pipelines.bin`, `host-pipelines.bin`), normal `Play.cmd` skips straight to a fast `victory warm --used` check (compiling only newly seen pipelines not yet in `warm-done.txt`; run `.\Play.cmd preload` anytime to force a full preload).
 
-### Option 2: Direct Binary (`victory.exe play`)
+### Option 2: Direct Binary & CLI Subcommands (`victory.exe`)
 
 ```powershell
+# Launch directly (reads victory-settings.txt if saved; keeps Frame Gen off unless requested)
 .\target\release\victory.exe play "D:\Games\MyDump\game_scarlett_master.exe"
+
+# Example manual launch with explicit profile & switches:
+.\target\release\victory.exe play "D:\Games\MyDump\game_scarlett_master.exe" --res 1080to1440 --dlss quality --framegen 2 --fps 1000
+.\target\release\victory.exe play "D:\Games\MyDump\game_scarlett_master.exe" --series-s --dlss balanced --set VICTORY_THIN_GATE_PERCENT=30
 ```
 
-*(You can also copy `target\release\victory.exe` next to `game_scarlett_master.exe` and double-click it.)*
+*(You can also copy `target\release\victory.exe` next to `game_scarlett_master.exe` and double-click it — `play` runs automatically.)*
+
+Additional CLI utilities in `victory.exe`:
+
+```powershell
+.\target\release\victory.exe shaders                  # Pre-translate shaders into cache
+.\target\release\victory.exe warm --used              # Compile previously used pipelines not yet in warm-done.txt
+.\target\release\victory.exe preload                  # Run shaders + warm + pack host-pipelines.bin
+.\target\release\victory.exe get-dlss                 # Download NVIDIA Streamline DLSS / FG runtime
+.\target\release\victory.exe get-d3d12                # Download Windows 10 D3D12 Agility SDK into target\release\D3D12
+.\target\release\victory.exe get-mfg                  # Optional MFG Unlocker (RTX 20/30 Frame Generation)
+.\target\release\victory.exe config                   # Show resolved paths from victory.toml / environment
+.\target\release\victory.exe upscaler-check --device --present  # Test Streamline DLSS / FG standalone
+```
 
 - **One-time 10-second warm-up restart:** On the very first launch of a newly built `victory.exe`, it automatically restarts once 10 seconds after entering the game world and saves a mark under `%LOCALAPPDATA%\victory\warmed\`. Later starts launch directly without restarting.
 - **In-game hotkeys:**

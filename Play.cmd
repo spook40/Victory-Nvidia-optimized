@@ -7,14 +7,33 @@ if not exist "%SCRIPT%" (
   echo Missing launcher script: %SCRIPT%
   exit /b 1
 )
+if /i "%~1"=="help" goto :help
+if /i "%~1"=="-h" goto :help
+if /i "%~1"=="--help" goto :help
+if "%~1"=="/?" goto :help
 if /i "%~1"=="check" (
-  %PSH% -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" -Check
-  exit /b %ERRORLEVEL%
+  shift
+  goto :check
 )
 if /i "%~1"=="preload" (
-  %PSH% -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" -FirstTime
-  exit /b %ERRORLEVEL%
+  shift
+  goto :preload
 )
+goto :run
+
+:help
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" -Help
+exit /b %ERRORLEVEL%
+
+:check
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" -Check %1 %2 %3 %4 %5 %6 %7 %8 %9
+exit /b %ERRORLEVEL%
+
+:preload
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" -FirstTime %1 %2 %3 %4 %5 %6 %7 %8 %9
+exit /b %ERRORLEVEL%
+
+:run
 %PSH% -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" %*
 set "CODE=%ERRORLEVEL%"
 if not "%CODE%"=="0" (
