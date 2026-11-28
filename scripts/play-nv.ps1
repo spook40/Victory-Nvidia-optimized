@@ -332,11 +332,13 @@ if ($useSeriesS) { $playArgs += '--series-s' }
 if ($useFg -ne 'off') { $playArgs += @('--framegen', $useFg) }
 foreach ($item in $Set) { if ($item -match '=') { $playArgs += @('--set', $item) } }
 
-# [3/5] First-time setup: pre-translate shaders, discover prologue pipelines in background, then preload + build library
+# [3/5] First-time setup: run only on fresh caches (missing shader/pipeline caches) or explicit -FirstTime (`Play.cmd preload`).
+# Rebuilds of victory.exe do NOT re-trigger full 88k preload; daily `warm --used` skips already-compiled pipelines via warm-done.txt.
+$knownShaders = Join-Path $pipelinesDir 'known-shaders.bin'
+$hostLib = Join-Path $pipelinesDir 'host-pipelines.bin'
 $setupMarker = Join-Path $localHome 'nv-setup-v1.done'
-$exeHash = (Get-FileHash -LiteralPath $victory -Algorithm SHA256).Hash.Substring(0, 16)
-$stampWanted = "$exeHash|$($hw.GpuName)"
-$setupDone = (Test-Path -LiteralPath $setupMarker) -and ((Get-Content -LiteralPath $setupMarker -TotalCount 1 -ErrorAction SilentlyContinue) -eq $stampWanted)
+$hasCaches = (Test-Path -LiteralPath $knownShaders) -and (Test-Path -LiteralPath $knownFile) -and (Test-Path -LiteralPath $hostLib) -and ($earlyCount -ge 10)
+$setupDone = $hasCaches -or (Test-Path -LiteralPath $setupMarker)
 
 if ($FirstTime -or (-not $setupDone -and -not $SkipPreload)) {
     $prevPreloadJobs = $env:VICTORY_PRELOAD_JOBS
@@ -344,7 +346,7 @@ if ($FirstTime -or (-not $setupDone -and -not $SkipPreload)) {
     if ($setCompactJobs) { $env:VICTORY_PRELOAD_JOBS = '4' }
     Push-Location $repo
     try {
-        Write-Step 'Setup 1/3' 'Pre-translating shaders for your GPU (prevents loading freezes; safe to interrupt)...'
+        Write-Step 'Setup 1/3' 'Pre-translating shaders for your GPU (already-cached shaders are skipped automatically)...'
         & $victory shaders $gameDir
         if ($LASTEXITCODE -ne 0) {
             Write-Step 'Warning' 'Shader pass stopped early; progress saved and will resume next time.'
@@ -372,18 +374,23 @@ if ($FirstTime -or (-not $setupDone -and -not $SkipPreload)) {
             }
         }
 
-        Write-Step 'Setup 3/3' 'Compiling discovered pipelines and packing host pipeline library (victory preload)...'
+        Write-Step 'Setup 3/3' 'Compiling remaining pipelines and packing host pipeline library (already-done pipelines are skipped)...'
         & $victory preload $gameDir
         if ($LASTEXITCODE -ne 0) {
             Write-Step 'Warning' 'Preload stopped early; partial progress was saved and will resume next time.'
         } else {
-            Set-Content -LiteralPath $setupMarker -Encoding UTF8 -Value $stampWanted
+            Set-Content -LiteralPath $setupMarker -Encoding UTF8 -Value $hw.GpuName
             Write-Step 'Setup 3/3' 'First-time shader & pipeline setup complete.'
         }
     } finally {
         Pop-Location
         if ($setCompactJobs) { Remove-Item Env:VICTORY_PRELOAD_JOBS -ErrorAction SilentlyContinue }
     }
+} elseif ($hasCaches) {
+    if (-not (Test-Path -LiteralPath $setupMarker)) {
+        Set-Content -LiteralPath $setupMarker -Encoding UTF8 -Value $hw.GpuName
+    }
+    Write-Step 'Setup' 'Existing shader & pipeline caches detected (skipping full preload; use Play.cmd preload to force).'
 }
 
 # [4/5] Every run: pre-compile any newly seen pipelines from previous sessions using warm --used
